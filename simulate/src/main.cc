@@ -17,6 +17,7 @@
 #include "glfw_adapter.h"
 #undef private
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -84,6 +85,10 @@ public:
   std::vector<double> f_ = {0, 0, 0};
 };
 inline ElasticBand elastic_band;
+
+// The bridge, once its thread has made it: the physics thread asks it for the
+// motor torques before every step (UnitreeSDK2BridgeBase::apply_motor_commands).
+inline std::atomic<UnitreeSDK2BridgeBase*> motor_bridge{nullptr};
 
 
 namespace
@@ -462,6 +467,7 @@ namespace
               sim.speed_changed = false;
 
               // run single step, let next iteration deal with timing
+              if (UnitreeSDK2BridgeBase* bridge = motor_bridge.load()) bridge->apply_motor_commands();
               mj_step(m, d);
               stepped = true;
             }
@@ -502,7 +508,8 @@ namespace
                   }
                 }
 
-                // call mj_step
+                // call mj_step, with motor torques from this step's starting state
+                if (UnitreeSDK2BridgeBase* bridge = motor_bridge.load()) bridge->apply_motor_commands();
                 mj_step(m, d);
                 stepped = true;
 
@@ -599,6 +606,7 @@ void *UnitreeSdk2BridgeThread(void *arg)
   } else {
     interface = std::make_unique<Go2Bridge>(m, d);
   }
+  motor_bridge = interface.get();
   interface->start();
   
   while (true)

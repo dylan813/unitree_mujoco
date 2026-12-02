@@ -10,6 +10,8 @@
 #include <unitree/idl/hg/IMUState_.hpp>
 
 #include <iostream>
+#include <mutex>
+#include <vector>
 
 #include "param.h"
 #include "physics_joystick.h"
@@ -40,6 +42,12 @@ public:
     }
 
     virtual void start() {}
+
+    // Motor torques from the latest LowCmd at the current joint state, written
+    // to mj_data_->ctrl. The physics thread calls this right before each
+    // mj_step(), so the PD terms use the state that step starts from; nothing
+    // else writes ctrl.
+    virtual void apply_motor_commands() {}
 
     void printSceneInformation()
     {
@@ -90,10 +98,23 @@ protected:
 
     std::shared_ptr<unitree::common::UnitreeJoystick> joystick = nullptr;
 
+    // qpos and qvel addresses of the joint each motor drives.
+    std::vector<int> motor_qpos_adr_, motor_dof_adr_;
+
     void _check_sensor()
     {
         num_motor_ = mj_model_->nu;
         dim_motor_sensor_ = MOTOR_SENSOR_NUM * num_motor_;
+
+        for (int i = 0; i < num_motor_; i++) {
+            if (mj_model_->actuator_trntype[i] != mjTRN_JOINT) {
+                std::cerr << "Actuator " << i << " does not drive a joint; the bridge's motors must." << std::endl;
+                exit(EXIT_FAILURE);
+            }
+            const int joint = mj_model_->actuator_trnid[2 * i];
+            motor_qpos_adr_.push_back(mj_model_->jnt_qposadr[joint]);
+            motor_dof_adr_.push_back(mj_model_->jnt_dofadr[joint]);
+        }
     
         // Find sensor addresses by name
         int sensor_id = -1;
@@ -171,20 +192,23 @@ public:
             "unitree_bridge", UT_CPU_ID_NONE, 1000, [this]() { this->run(); });
     }
 
+    // Physics thread. lowcmd->mutex_ is the lock the DDS handler copies each
+    // LowCmd under, so a command is read whole.
+    void apply_motor_commands() override
+    {
+        std::lock_guard<std::mutex> lock(lowcmd->mutex_);
+        for(int i(0); i<num_motor_; i++) {
+            const auto & m = lowcmd->msg_.motor_cmd()[i];
+            const double q  = mj_data_->qpos[motor_qpos_adr_[i]];
+            const double dq = mj_data_->qvel[motor_dof_adr_[i]];
+            mj_data_->ctrl[i] = m.tau() + m.kp() * (m.q() - q) + m.kd() * (m.dq() - dq);
+        }
+    }
+
     virtual void run()
     {
         if(!mj_data_) return;
         if(lowstate->joystick) { lowstate->joystick->update(); }
-        // lowcmd
-        {
-            std::lock_guard<std::mutex> lock(lowcmd->mutex_);
-            for(int i(0); i<num_motor_; i++) {
-                auto & m = lowcmd->msg_.motor_cmd()[i];
-                mj_data_->ctrl[i] = m.tau() +
-                                    m.kp() * (m.q() - mj_data_->sensordata[i]) +
-                                    m.kd() * (m.dq() - mj_data_->sensordata[i + num_motor_]);
-            }
-        }
 
         // lowstate
         if(lowstate->trylock()) {
